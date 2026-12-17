@@ -4,6 +4,13 @@ on:
   push:
     branches:
       - 'preparation/hostinger-*'
+    paths:
+      - '.github/workflows/hostinger-readiness.yml'
+      - 'android/**'
+      - 'lib/**'
+      - 'assets/**'
+      - 'pubspec.yaml'
+      - 'pubspec.lock'
   workflow_dispatch:
 
 # Compilation only: no deployment, installation, credentials or production API
@@ -72,6 +79,7 @@ jobs:
           "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest print \
             build/app/outputs/flutter-apk/app-debug.apk > "$RUNNER_TEMP/compiled-manifest.xml"
           python3 - <<'PY'
+          import json
           import os
           import xml.etree.ElementTree as ET
           from pathlib import Path
@@ -85,7 +93,13 @@ jobs:
           schemes = [data.get(android + 'scheme') for data in callbacks[0].findall('./intent-filter/data')]
           project = ('6aa91956000d1d490a3e' if os.environ['CONFIGURATION'] == 'cloud-default'
                      else 'hostinger-ci-check')
+          affinity = callbacks[0].get(android + 'taskAffinity')
+          print(json.dumps({'package': root.get('package'), 'callbackSchemes': schemes,
+                            'taskAffinity': affinity}))
           assert schemes == ['appwrite-callback-' + project], 'Compiled OAuth scheme is inconsistent'
-          assert callbacks[0].get(android + 'taskAffinity') == '', 'OAuth activity task affinity changed'
+          # Android's BinaryXmlParser renders typed NULL/data=1 as @empty.
+          # It is the compiled empty value; absent, @null and named affinities
+          # remain refused. See tools/base/apkparser/.../BinaryXmlParser.java.
+          assert affinity in ('', '@empty'), 'OAuth activity task affinity changed'
           print('Compiled APK keeps its application ID and has the expected OAuth callback.')
           PY

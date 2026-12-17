@@ -88,6 +88,15 @@ The executor lacked an Android SDK. Native build evidence must come from the
 prepared CI run or a correctly configured Android build environment. Do not
 report a source-level manifest test as an APK compilation or OAuth success.
 
+**Android checkpoint:** CI run `49963248330` compiled both debug APKs and passed
+the actual package/callback assertions. Its last empty-task-affinity assertion
+failed because the initial checker only accepted a literal empty XML string.
+The official Android `BinaryXmlParser` also renders the typed empty value as
+`@empty`. The checker now accepts precisely those two empty forms, still rejects
+missing/`@null`/named affinity, and prints only allowlisted packaging metadata.
+The follow-up native check is pending; no application code or endpoint changed
+for this CI correction. Documentation-only updates no longer rerun native builds.
+
 ## Exact continuation
 
 1. Finish and record the isolated branch's native compilation. Preserve actual
