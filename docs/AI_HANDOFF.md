@@ -80,40 +80,51 @@ not required. A real Apple-device OAuth check remains a separate acceptance gate
   three-event equal-timestamp false pass. It now verifies every possible
   combination up to six complete journal orders per owner and refuses larger
   unresolved sets. This does not change production ordering or cursor logic.
-- Real private snapshot replay, native Android CI compilation, actual Google
-  OAuth, live SDK/server compatibility and physical two-device acceptance have
-  not been proved by these offline results.
+- Real private snapshot replay, actual Google OAuth, live SDK/server
+  compatibility and physical two-device acceptance have not been proved by
+  these offline results. Native Android compilation was verified separately
+  as recorded below.
 
-The executor lacked an Android SDK. Native build evidence must come from the
-prepared CI run or a correctly configured Android build environment. Do not
-report a source-level manifest test as an APK compilation or OAuth success.
+## Native Android verification
 
-**Android checkpoint:** CI runs `49963248330` and `49964437577` compiled both
-debug APKs and passed the actual package/callback assertions. The second run
-revealed that `apkanalyzer` prints the empty-affinity candidate as
-`@string/0x20`, so neither literal-empty nor typed-null formatting established
-its actual value. The checker now asks the installed Android `aapt2 dump
-xmltree` to decode the compiled attribute and requires an explicitly empty
-string on exactly the OAuth callback activity. Missing/null/named/reference
-values remain refused; only allowlisted packaging metadata is printed.
-The follow-up native check is pending; no application code or endpoint changed
-for these CI corrections. Documentation-only updates do not rerun native builds.
+[CI run 49965740477](https://github.com/Islombeck/SurahCycle/actions/runs/49965740477)
+completed successfully for both configurations on commit
+`ce52367b5d70749028223ff0daf969e938e7a9de`.
+
+- The default Cloud and synthetic migration-override debug APKs both compiled.
+- Both retain application ID `dev.murajaah.murajaah`.
+- The callback matches the actual project in each build, including values
+  supplied through `--dart-define-from-file`.
+- AAPT2 independently decoded an explicitly empty `taskAffinity` on exactly
+  `com.linusu.flutter_web_auth_2.CallbackActivity`.
+
+Earlier runs compiled both APKs but failed the packaging checker because
+`apkanalyzer` rendered the empty string as `@string/0x20`. The final checker
+resolves the actual attribute using installed Android Build Tools and requires
+the decoded empty string. It does not accept arbitrary references, absent
+attributes, nulls or named affinities. No application code or endpoint changed
+during those checker corrections.
+
+This is compilation/packaging evidence, not a successful Google round trip,
+a signed release, an installed update or live API acceptance. The workflow does
+not deploy, upload APKs, use production secrets or call production backends.
+Subsequent documentation-only checkpoints do not change this tested code.
 
 ## Exact continuation
 
-1. Finish and record the isolated branch's native compilation. Preserve actual
-   command results and any skipped gates. Python audit/compare and real-client
-   replay are separate required gates; neither replaces the other.
-2. Obtain authenticated shell access to the existing VPS and inspect its real
+Python audit/compare and real-client replay are separate required gates;
+neither replaces the other. Preserve actual results and explicitly skipped gates.
+
+1. Obtain authenticated shell access to the existing VPS and inspect its real
    private Appwrite installation without altering unrelated hosted services.
-3. Restore authorised access to the source if required for the final delta,
+2. Restore authorised access to the source if required for the final delta,
    without changing the plan or deleting data. Obtain fresh private
    source and destination captures; do not reuse the historical count as proof.
-4. Verify retained user ID, Google subject and a current Google-created session
+3. Verify retained user ID, Google subject and a current Google-created session
    on the destination. Use the session-verification command, not email matching.
-5. Run the opt-in client replay on the verified destination snapshot, perform
+4. Run the opt-in client replay on the verified destination snapshot, perform
    live API/two-device checks, and restore a current full backup in isolation.
-6. Prepare the exact endpoint, configuration, commit/build, fresh counts/hashes,
+5. Prepare the exact endpoint, configuration, commit/build, fresh counts/hashes,
    callback changes and return plan. Then ask the owner for cutover consent.
 
 If access is unavailable, keep the remaining gates explicitly blocked. Do not
