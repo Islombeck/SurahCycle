@@ -76,6 +76,25 @@ final class _AccountScreenState extends ConsumerState<AccountScreen> {
   /// address.
   Widget _unreachable(AppLocalizations l10n, Object? error) {
     final reason = error is SyncAccountException ? error.reason : null;
+    if (_isRejectedAccount(reason)) {
+      return _Body(
+        children: <Widget>[
+          _StatusCard(
+            key: const ValueKey<String>('account-identity-mismatch'),
+            title: l10n.accountMismatchTitle,
+            body: l10n.accountMismatchBody,
+            icon: Icons.person_off_outlined,
+          ),
+          const SizedBox(height: 12),
+          OutlinedButton(
+            key: const ValueKey<String>('account-sign-out'),
+            onPressed: _busy ? null : _signOut,
+            child: Text(l10n.accountSignOut),
+          ),
+          _retryButton(l10n),
+        ],
+      );
+    }
     if (reason == _pausedProjectReason) {
       return _Body(
         children: <Widget>[
@@ -113,6 +132,9 @@ final class _AccountScreenState extends ConsumerState<AccountScreen> {
   );
 
   static const String _pausedProjectReason = 'account-project-paused';
+
+  static bool _isRejectedAccount(String? reason) =>
+      reason == 'unexpected-account-id' || reason == 'account-session-rejected';
 
   /// What the adapters promise every reason looks like.
   static final RegExp _isCategory = RegExp(r'^[a-z0-9-]+$');
@@ -197,9 +219,8 @@ final class _AccountScreenState extends ConsumerState<AccountScreen> {
           extra: <Widget>[
             // A card of its own, and for the same reason the one below it is:
             // "Синхронизация включена · Ждут отправки: 0" is true of a device
-            // whose pull has been dead since its first page, and it is what
-            // his second phone showed for an hour on 2026-09-23 while it
-            // received nothing. Every number on that screen was correct.
+            // whose pull has been stalled since its first page. Accurate
+            // outgoing queue counts do not prove incoming sync is healthy.
             //
             // The category behind it stays unshown, as everywhere else here:
             // it can name a transport, and what the owner does about any of
@@ -638,13 +659,18 @@ final class _AccountScreenState extends ConsumerState<AccountScreen> {
     setState(() => _busy = true);
     try {
       await action();
-    } on Object {
+    } on Object catch (error) {
       // The reason is deliberately not shown. It can carry a provider message,
-      // and those quote the user's own address back at them.
+      // and those quote the user's own address back at them. The two identity
+      // guard categories have their own fixed, localized explanation.
       if (mounted) {
+        final message =
+            error is SyncAccountException && _isRejectedAccount(error.reason)
+            ? context.l10n.accountMismatchTitle
+            : failureMessage;
         ScaffoldMessenger.of(
           context,
-        ).showSnackBar(SnackBar(content: Text(failureMessage)));
+        ).showSnackBar(SnackBar(content: Text(message)));
       }
     } finally {
       ref.invalidate(currentAccountProvider);

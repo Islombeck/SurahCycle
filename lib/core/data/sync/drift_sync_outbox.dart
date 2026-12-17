@@ -23,6 +23,70 @@ final class DriftSyncOutbox implements SyncOutbox {
   final AppDatabase _database;
   final SyncOwnerKey owner;
 
+  /// Copies pending work to the same retained account on a new backend.
+  ///
+  /// Called only by the migration backfill, after its backup/merge decision.
+  /// Hard-deleted learning plans exist only as queued tombstones, so scanning
+  /// domain rows alone would lose their deletions. IDs and idempotency keys
+  /// survive the copy. The source remains available for recovery/rollback.
+  Future<Map<SyncEntityType, int>> copyPendingTo(
+    DriftSyncOutbox destination, {
+    required DateTime nowUtc,
+  }) {
+    if (!identical(_database, destination._database) ||
+        owner.userId == null ||
+        !destination.owner.belongsToUser(owner.userId!)) {
+      throw StateError('Migration must retain the database and account owner.');
+    }
+    if (owner == destination.owner) {
+      throw StateError('Migration requires a different backend scope.');
+    }
+    return _database.transaction(() async {
+      final rows =
+          await (_database.select(_database.syncOutboxEntries)
+                ..where((row) => row.ownerKey.equals(owner.value))
+                ..orderBy(<OrderClauseGenerator<$SyncOutboxEntriesTable>>[
+                  (row) => OrderingTerm.asc(row.enqueuedAtUs),
+                  (row) =>
+                      OrderingTerm.asc(const CustomExpression<int>('rowid')),
+                ]))
+              .get();
+      if (rows.any((row) => row.status != _pending)) {
+        // A permanently refused event needs inspection. Quietly ignoring it
+        // would make migration appear complete while leaving work behind.
+        throw const SyncActivationException(
+          'migration-source-has-quarantined-changes',
+        );
+      }
+      final counts = <SyncEntityType, int>{};
+      for (final row in rows) {
+        final envelope = SyncEnvelope.fromJson(
+          jsonDecode(row.envelopeJson) as Map<String, Object?>,
+        );
+        if (envelope.userId != null && envelope.userId != owner.userId) {
+          throw StateError('Migration envelope belongs to another account.');
+        }
+        final current = await destination._pendingForEntity(envelope.entityKey);
+        if (current != null &&
+            current.envelopeUpdatedAtUs >
+                envelope.updatedAtUtc.microsecondsSinceEpoch) {
+          // This is historical replay, not a new user deletion. The live
+          // enqueue policy deliberately favours a newly issued tombstone, but
+          // an old Cloud delete must not erase a newer destination restore.
+          // The surrounding transaction makes this check and enqueue atomic.
+          continue;
+        }
+        await destination.enqueue(envelope, nowUtc: nowUtc);
+        counts.update(
+          envelope.entityType,
+          (count) => count + 1,
+          ifAbsent: () => 1,
+        );
+      }
+      return counts;
+    });
+  }
+
   @override
   Future<void> enqueue(SyncEnvelope envelope, {required DateTime nowUtc}) {
     if (!nowUtc.isUtc) {
@@ -234,15 +298,12 @@ final class DriftSyncOutbox implements SyncOutbox {
     );
     // "Delete me if a better one exists", not "keep the group's maximum".
     //
-    // The first attempt was `GROUP BY entity_key HAVING max(updated_at)`, and
-    // it deleted 34 of the owner's 112 refused records on a copy of his
-    // database. Two faults in one line: a bare `rowid` beside a GROUP BY is an
-    // arbitrary row of the group, and `HAVING max(x)` filters on whether that
-    // maximum is *truthy* — so every entry carrying `kUndatedByThisDevice`,
-    // which is the epoch and therefore zero, was dropped. Those were exactly
-    // his rotation schemes and routine templates: the rows schema v10 left
-    // undated, which are the ones most likely to be queued and least likely to
-    // be noticed missing.
+    // `GROUP BY entity_key HAVING max(updated_at)` loses undated entries.
+    // A bare `rowid` beside a GROUP BY is an arbitrary row of the group, and
+    // `HAVING max(x)` filters on whether that maximum is truthy. Every entry
+    // carrying `kUndatedByThisDevice` has the epoch value zero and would be
+    // dropped, including rotation schemes and routine templates left undated
+    // by schema v10. Compare candidate rows explicitly to preserve them.
     await _database.customUpdate(
       'DELETE FROM sync_outbox_entries '
       "WHERE owner_key = ? AND status = 'quarantined' AND EXISTS ("

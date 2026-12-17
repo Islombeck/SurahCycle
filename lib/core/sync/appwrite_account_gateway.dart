@@ -2,14 +2,14 @@
 ///
 /// This file establishes **identity only**. Signing in here does not move a
 /// single recitation: activation is a separate, explicit decision
-/// ([SyncActivationGateway]), and the data gateway does not exist yet because
-/// no cloud tables have been provisioned. That separation is deliberate — an
+/// ([SyncActivationGateway]), before the TablesDB sync log may be used. An
 /// account that silently started rewriting local history on first login is the
 /// one failure this architecture is built to prevent.
 library;
 
 import 'package:flutter/foundation.dart';
 
+import 'appwrite_session_guard.dart';
 import 'sync_ports.dart';
 
 /// The slice of Appwrite's `Account` service this gateway needs.
@@ -51,17 +51,16 @@ abstract interface class AppwriteAccountApi {
 /// The app authenticates with Google or Yandex and nothing else. That is the
 /// right product decision and it is not changed here — but it means a test
 /// account is a *Google account*, and the acceptance sequence needs two devices
-/// on one account that is not the owner's. Registering an identity in his name
-/// to satisfy a test is worse than this.
+/// sharing a dedicated test account. It must not register or modify a real
+/// user's identity merely to satisfy a test.
 ///
 /// So: a password sign-in that exists for acceptance runs against a **separate
 /// Appwrite project** with no real data in it, kept off the [AccountGateway]
 /// port so nothing in the product can reach it by accident, and **refused
 /// outside a debug build** rather than merely hidden from the screen.
 ///
-/// It does not make the OAuth flow any less tested. It cannot: it is a
-/// different path, and §6.6 item 2 is closed by the owner's own phones, not by
-/// this.
+/// Password acceptance covers a different authentication path. Real OAuth
+/// round-trip and session-persistence checks remain separate device tests.
 abstract interface class DebugPasswordSignIn {
   /// Throws [SyncAccountException] `password-sign-in-is-debug-only` in a
   /// release build, before contacting anything.
@@ -88,9 +87,27 @@ final class SyncAccountException implements Exception {
 
 final class AppwriteAccountGateway
     implements AccountGateway, DebugPasswordSignIn {
-  const AppwriteAccountGateway(this._api);
+  AppwriteAccountGateway(
+    this._api, {
+    this.expectedUserId = '',
+    AppwriteSessionGuard? sessionGuard,
+  }) : _sessionGuard = sessionGuard ?? AppwriteSessionGuard();
 
   final AppwriteAccountApi _api;
+  final AppwriteSessionGuard _sessionGuard;
+
+  /// Optional migration guard, supplied by a verified build configuration.
+  ///
+  /// A retained Appwrite user id is the identity boundary. An email address
+  /// or a successful Google redirect does not prove that the imported account
+  /// was used. Empty preserves the normal multi-account Cloud behavior.
+  final String expectedUserId;
+
+  /// While linking, an SDK error can happen after the browser changed the
+  /// session. Keep the original identity until the link succeeds or the user
+  /// explicitly signs out; a subsequent screen refresh must not accept the
+  /// unintended account, even if best-effort session cleanup was offline.
+  String? _linkingUserId;
 
   /// Appwrite's own provider spelling, which is also what the redirect URIs
   /// registered with Google and Yandex are keyed by.
@@ -122,17 +139,12 @@ final class AppwriteAccountGateway
   }
 
   @override
-  Future<SyncAccount> signIn(SyncAuthProvider provider) async {
-    await _api.createOAuth2Session(_nameOf(provider));
-    final userId = await _api.currentUserId();
-    if (userId == null) {
-      // The browser flow returned without leaving a session behind. Treating
-      // this as success would put the account screen into a signed-in state
-      // that every later call contradicts.
-      throw const SyncAccountException('no-session-after-sign-in');
-    }
-    return _accountFor(userId);
-  }
+  Future<SyncAccount> signIn(SyncAuthProvider provider) =>
+      _changeIdentity(() async {
+        final before = await _beforeSignIn();
+        await _api.createOAuth2Session(_nameOf(provider));
+        return _afterSignIn(before);
+      });
 
   @override
   Future<SyncAccount> signInWithPassword({
@@ -145,16 +157,17 @@ final class AppwriteAccountGateway
       // that has to say no.
       throw const SyncAccountException('password-sign-in-is-debug-only');
     }
-    await _api.createEmailPasswordSession(email: email, password: password);
-    final userId = await _api.currentUserId();
-    if (userId == null) {
-      throw const SyncAccountException('no-session-after-sign-in');
-    }
-    return _accountFor(userId);
+    return _changeIdentity(() async {
+      final before = await _beforeSignIn();
+      await _api.createEmailPasswordSession(email: email, password: password);
+      return _afterSignIn(before);
+    });
   }
 
   @override
-  Future<SyncAccount> linkIdentity(SyncAuthProvider provider) async {
+  Future<SyncAccount> linkIdentity(
+    SyncAuthProvider provider,
+  ) => _changeIdentity(() async {
     final before = await _api.currentUserId();
     if (before == null) {
       // The port's rule, enforced rather than documented: an unauthenticated
@@ -162,6 +175,8 @@ final class AppwriteAccountGateway
       // email address could attach themselves to someone else's history.
       throw const SyncIdentityLinkException('not-signed-in');
     }
+    _requireAllowedUser(before);
+    _linkingUserId = before;
 
     await _api.createOAuth2Session(_nameOf(provider));
 
@@ -173,24 +188,27 @@ final class AppwriteAccountGateway
       // Appwrite attaches the new session to the logged-in account, but if the
       // provider's email already belongs to a different user it signs into that
       // one instead. That is a silent account switch, and the caller asked to
-      // link, not to switch. Say so rather than returning a stranger's account
-      // as though the link had worked.
+      // link, not to switch. Revoke only the newly selected session. If that
+      // fails, _linkingUserId keeps the account unavailable to sync.
+      await _discardChangedSession(before: before, after: after);
       throw const SyncIdentityLinkException('provider-belongs-to-another-user');
     }
-    return _accountFor(after);
-  }
+    final account = await _accountFor(after);
+    _linkingUserId = null;
+    return account;
+  });
 
   @override
-  Future<void> signOut() => _api.deleteCurrentSession();
+  Future<void> signOut() => _changeIdentity(() async {
+    await _api.deleteCurrentSession();
+    _linkingUserId = null;
+  });
 
   @override
   Future<Map<String, Object?>> exportCloudData() async {
-    // There is no cloud data to export. No database or table has been
-    // provisioned for this project yet, so the only thing an export could
-    // honestly contain is the identity itself — and returning an empty map
-    // shaped like a successful export would teach the user their history is
-    // backed up when nothing of theirs has ever left the device.
-    throw const SyncAccountException('cloud-data-not-provisioned');
+    // Sync data exists in TablesDB, but this port has no complete export
+    // implementation. Returning an empty map would falsely claim a backup.
+    throw const SyncAccountException('cloud-export-not-implemented');
   }
 
   @override
@@ -208,6 +226,7 @@ final class AppwriteAccountGateway
   }
 
   Future<SyncAccount> _accountFor(String userId) async {
+    _requireAllowedUser(userId);
     final names = await _api.identityProviders();
     final providers = <SyncAuthProvider>{};
     for (final name in names) {
@@ -217,6 +236,67 @@ final class AppwriteAccountGateway
       }
     }
     return SyncAccount(userId: userId, linkedProviders: providers);
+  }
+
+  Future<String?> _beforeSignIn() async {
+    final userId = await _api.currentUserId();
+    if (userId == null) {
+      _linkingUserId = null;
+    } else {
+      // An existing session is never revoked merely because a migration build
+      // expected another account. The screen offers an explicit sign-out.
+      _requireAllowedUser(userId);
+    }
+    return userId;
+  }
+
+  Future<SyncAccount> _afterSignIn(String? before) async {
+    final userId = await _api.currentUserId();
+    if (userId == null) {
+      throw const SyncAccountException('no-session-after-sign-in');
+    }
+    try {
+      _requireAllowedUser(userId);
+    } on SyncAccountException {
+      await _discardChangedSession(before: before, after: userId);
+      rethrow;
+    }
+    return _accountFor(userId);
+  }
+
+  void _requireAllowedUser(String userId) {
+    if (expectedUserId.isNotEmpty && userId != expectedUserId) {
+      throw const SyncAccountException('unexpected-account-id');
+    }
+    if (_linkingUserId != null && userId != _linkingUserId) {
+      throw const SyncAccountException('account-session-rejected');
+    }
+  }
+
+  Future<void> _discardChangedSession({
+    required String? before,
+    required String after,
+  }) async {
+    if (before == after) {
+      return;
+    }
+    try {
+      // Do not revoke a different session selected since the failed flow.
+      if (await _api.currentUserId() == after) {
+        await _api.deleteCurrentSession();
+      }
+    } on Object {
+      // Keep the identity refusal as the primary error, without leaking an
+      // SDK message. The expected-id/link guard remains in force on re-read.
+    }
+  }
+
+  Future<T> _changeIdentity<T>(Future<T> Function() action) async {
+    try {
+      return await _sessionGuard.changeIdentity(action);
+    } on AppwriteSessionBusyException {
+      throw const SyncAccountException('account-change-in-progress');
+    }
   }
 
   static String _nameOf(SyncAuthProvider provider) =>

@@ -15,6 +15,9 @@ void main() {
       expect(config.isReady, isTrue);
       expect(config.endpoint, 'https://fra.cloud.appwrite.io/v1');
       expect(config.projectId, '6aa91956000d1d490a3e');
+      expect(config.endpoint, AppwriteConfig.defaultEndpoint);
+      expect(config.projectId, AppwriteConfig.defaultProjectId);
+      expect(config.expectedUserId, isEmpty);
       expect(config.problem, isNull);
     });
 
@@ -26,6 +29,19 @@ void main() {
 
       expect(config.isReady, isTrue);
       expect(config.endpoint, 'https://fra.cloud.appwrite.io/v1');
+    });
+
+    test('a separate HTTPS API can pin the verified retained account', () {
+      final config = AppwriteConfig.resolve(
+        endpoint: ' https://appwrite.example.test:8443/api/v1 ',
+        projectId: ' migration-project ',
+        expectedUserId: ' Retained_user-1 ',
+      );
+
+      expect(config.isReady, isTrue);
+      expect(config.endpoint, 'https://appwrite.example.test:8443/api/v1');
+      expect(config.expectedUserId, 'Retained_user-1');
+      expect(config.toString(), isNot(contains('Retained_user-1')));
     });
   });
 
@@ -95,12 +111,66 @@ void main() {
       expect(config.problem, contains('/v1'));
     });
 
+    test('https without a host cannot be used as an API endpoint', () {
+      for (final endpoint in <String>['https:/v1', 'https:///v1']) {
+        final config = AppwriteConfig.resolve(
+          endpoint: endpoint,
+          projectId: 'migration-project',
+        );
+
+        expect(config.isReady, isFalse, reason: endpoint);
+        expect(config.problem, contains('host'));
+      }
+    });
+
+    test('credentials, queries and fragments cannot enter the client URL', () {
+      for (final endpoint in <String>[
+        'https://private-user:private-value@appwrite.example.test/v1',
+        'https://@appwrite.example.test/v1',
+        'https://appwrite.example.test/v1?session=private-value',
+        'https://appwrite.example.test/v1?',
+        'https://appwrite.example.test/v1#private-value',
+        'https://appwrite.example.test/v1#',
+      ]) {
+        final config = AppwriteConfig.resolve(
+          endpoint: endpoint,
+          projectId: 'migration-project',
+        );
+
+        expect(config.isReady, isFalse, reason: endpoint);
+        expect(config.toString(), isNot(contains('private-value')));
+        expect(config.toString(), isNot(contains('private-user')));
+      }
+    });
+
+    test('project ids must work with the pinned mobile OAuth scheme', () {
+      for (final projectId in <String>[
+        '../project',
+        'project id',
+        '-project',
+        'project_id',
+        'ProjectID',
+        'p' * 37,
+      ]) {
+        expect(
+          AppwriteConfig.resolve(
+            endpoint: 'https://appwrite.example.test/v1',
+            projectId: projectId,
+          ).isReady,
+          isFalse,
+          reason: projectId,
+        );
+      }
+    });
+
     test('a malformed configuration is never ready', () {
       for (final endpoint in <String>[
         '',
         'nonsense',
         'http://fra.cloud.appwrite.io/v1',
         'https://fra.cloud.appwrite.io',
+        'https://appwrite.example.test:0/v1',
+        'https://appwrite.example.test:65536/v1',
       ]) {
         expect(
           AppwriteConfig.resolve(endpoint: endpoint, projectId: 'x').isReady,
@@ -108,6 +178,32 @@ void main() {
           reason: '"$endpoint" must not be treated as usable',
         );
       }
+    });
+
+    test('the migration account id is optional but must be an Appwrite id', () {
+      for (final userId in <String>[
+        'email@example.test',
+        'user/id',
+        'u' * 37,
+      ]) {
+        final config = AppwriteConfig.resolve(
+          endpoint: AppwriteConfig.defaultEndpoint,
+          projectId: AppwriteConfig.defaultProjectId,
+          expectedUserId: userId,
+        );
+
+        expect(config.isReady, isFalse);
+        expect(config.problem, contains('user id'));
+        expect(config.toString(), isNot(contains(userId)));
+      }
+      expect(
+        AppwriteConfig.resolve(
+          endpoint: '',
+          projectId: '',
+          expectedUserId: 'retained-user',
+        ).status,
+        AppwriteConfigStatus.malformed,
+      );
     });
   });
 
@@ -131,5 +227,17 @@ void main() {
     expect(text.toLowerCase(), isNot(contains('key')));
     expect(text.toLowerCase(), isNot(contains('secret')));
     expect(text.toLowerCase(), isNot(contains('token')));
+  });
+
+  test('changing the expected identity changes the configuration value', () {
+    final normal = AppwriteConfig.fromEnvironment();
+    final migration = AppwriteConfig.resolve(
+      endpoint: normal.endpoint,
+      projectId: normal.projectId,
+      expectedUserId: 'retained-user',
+    );
+
+    expect(migration, isNot(normal));
+    expect(<AppwriteConfig>{normal, migration}, hasLength(2));
   });
 }

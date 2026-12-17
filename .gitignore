@@ -10,6 +10,11 @@ coverage/
 # Local tooling and secrets
 .tools/
 .env
+.env.*
+!.env.example
+*.private.json
+__pycache__/
+*.py[cod]
 *.jks
 *.keystore
 *.p12

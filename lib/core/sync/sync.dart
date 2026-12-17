@@ -1,9 +1,9 @@
 /// Account and progress sync.
 ///
 /// [AccountGateway] now has a production implementation
-/// ([AppwriteAccountGateway]); [SyncGateway] still does not, because no cloud
-/// table has been provisioned. Signing in is therefore possible and moving data
-/// is not — which is exactly the split the architecture asks for, not a gap.
+/// ([AppwriteAccountGateway]); [SyncGateway] uses the provisioned TablesDB log.
+/// Signing in establishes identity. Moving data still requires the explicit
+/// backup, preview and merge activation decision.
 /// See `docs/ACCOUNT_SYNC_ARCHITECTURE.md` and
 /// `docs/adr/ADR-0001-account-sync-backend.md`.
 ///
@@ -27,6 +27,7 @@ export 'fake_sync_backend.dart';
 export 'in_memory_sync_outbox.dart';
 export 'sync_activation_coordinator.dart';
 export 'sync_app_setting_policy.dart';
+export 'sync_backend_scope.dart';
 export 'sync_backfill.dart';
 export 'sync_cycle.dart';
 export 'sync_engine.dart';

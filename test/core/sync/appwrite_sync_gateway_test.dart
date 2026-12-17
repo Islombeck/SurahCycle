@@ -64,11 +64,11 @@ void main() {
     final valid = RegExp(r'^[a-zA-Z0-9][a-zA-Z0-9._-]{0,35}$');
 
     test('an identifier this app uses would not have been accepted', () {
-      // Not a hypothetical: these two are his, read off his device. The first
-      // carries colons, the second is 42 characters long.
-      expect(valid.hasMatch('routine-session:2026-09-22:witr:qada'), isFalse);
+      // Synthetic fixtures cover both invalid shapes: one includes colons,
+      // and the other exceeds the 36-character limit.
+      expect(valid.hasMatch('synthetic:record:0000000000000000000'), isFalse);
       expect(
-        valid.hasMatch('routine-session:2026-09-22:jumuah:ordinary'),
+        valid.hasMatch('synthetic-record-0000000000000000000000000'),
         isFalse,
       );
     });
@@ -81,7 +81,7 @@ void main() {
             id: 'envelope-1',
             deviceId: 'device-1',
             entityType: type,
-            entityId: 'routine-session:2026-09-22:jumuah:ordinary',
+            entityId: 'synthetic-record-0000000000000000000000000',
             operation: SyncOperation.upsert,
             schemaVersion: 9,
             createdAtUtc: createdAt,
@@ -274,6 +274,63 @@ void main() {
   });
 
   group('pulling', () {
+    test(
+      'a foreign owner row blocks the page before it reaches the database',
+      () {
+        final gateway = AppwriteSyncGateway(
+          api: _FakeSyncApi(
+            page: AppwriteSyncPage(
+              rows: <Map<String, Object?>>[
+                rowOf(),
+                rowOf(id: 'foreign')..['userId'] = 'another-user',
+              ],
+              lastRowId: 'foreign',
+              hasMore: false,
+            ),
+          ),
+          userId: owner,
+        );
+        expect(
+          () => gateway.pull(after: SyncCursor.beginning),
+          throwsA(
+            isA<SyncTransportException>().having(
+              (e) => e.reason,
+              'reason',
+              'remote-owner-mismatch',
+            ),
+          ),
+        );
+      },
+    );
+
+    test(
+      'an imported upsert with a missing payload is not an empty change',
+      () {
+        for (final invalid in <Object?>[null, 7, <String, Object?>{}]) {
+          final gateway = AppwriteSyncGateway(
+            api: _FakeSyncApi(
+              page: AppwriteSyncPage(
+                rows: <Map<String, Object?>>[rowOf(payload: invalid)],
+                lastRowId: 'entity-1',
+                hasMore: false,
+              ),
+            ),
+            userId: owner,
+          );
+          expect(
+            () => gateway.pull(after: SyncCursor.beginning),
+            throwsA(
+              isA<SyncTransportException>().having(
+                (e) => e.reason,
+                'reason',
+                'remote-payload-malformed',
+              ),
+            ),
+          );
+        }
+      },
+    );
+
     test(
       'rows become envelopes, and the cursor follows the last one',
       () async {

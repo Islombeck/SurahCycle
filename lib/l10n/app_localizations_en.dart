@@ -1319,6 +1319,13 @@ class AppLocalizationsEn extends AppLocalizations {
       'You may be offline. This does not mean you were signed out.';
 
   @override
+  String get accountMismatchTitle => 'This is a different account';
+
+  @override
+  String get accountMismatchBody =>
+      'Sign out and sign in with your original account. Your data on this phone is preserved, and syncing with this account is blocked.';
+
+  @override
   String get accountPausedTitle => 'The project is paused';
 
   @override

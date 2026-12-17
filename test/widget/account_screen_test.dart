@@ -246,9 +246,8 @@ void main() {
   testWidgets('an exchange that keeps failing is said out loud', (
     tester,
   ) async {
-    // What his second phone showed for an hour on 2026-09-23 while it received
-    // nothing: sync on, nothing queued, nothing refused. Every number true.
-    // The pull had been dead since its first page and no line said so.
+    // Sync can be active with an empty outgoing queue while the incoming pull
+    // is stalled. The screen must still expose that failure.
     await _pump(
       tester,
       account: _user,
@@ -357,11 +356,8 @@ void main() {
   });
 
   testWidgets('refused records can be offered again, by hand', (tester) async {
-    // It happened: a defect in this client made the server refuse every record
-    // whose id contains a colon, and 112 of the owner's prayer sessions,
-    // routines and schemes sat in quarantine with nothing able to release
-    // them. A permanent refusal has always promised an explicit recovery; this
-    // is the first thing that offers one.
+    // Invalid row IDs can leave records in quarantine. A permanent refusal
+    // needs an explicit recovery action after its cause has been corrected.
     await _pump(
       tester,
       account: _user,
@@ -443,6 +439,91 @@ void main() {
     expect(gateway.signInCalls, <SyncAuthProvider>[SyncAuthProvider.google]);
   });
 
+  for (final reason in <String>[
+    'unexpected-account-id',
+    'account-session-rejected',
+  ]) {
+    testWidgets('$reason offers explicit sign-out without activating sync', (
+      tester,
+    ) async {
+      final gateway = _FakeAccountGateway(
+        readFailure: SyncAccountException(reason),
+      );
+      await _pump(tester, gateway: gateway, readAccountFromGateway: true);
+
+      expect(find.text(l10n.accountMismatchTitle), findsOneWidget);
+      expect(find.text(l10n.accountMismatchBody), findsOneWidget);
+      expect(find.text(l10n.accountUnknownTitle), findsNothing);
+      expect(find.text(l10n.accountSyncOnTitle), findsNothing);
+      expect(
+        find.byKey(const ValueKey<String>('account-sign-in-google')),
+        findsNothing,
+      );
+      expect(
+        gateway.signOutCalls,
+        0,
+        reason: 'recovery must be an explicit action',
+      );
+
+      await tester.tap(find.byKey(const ValueKey<String>('account-sign-out')));
+      await tester.pumpAndSettle();
+
+      expect(gateway.signOutCalls, 1);
+      expect(find.text(l10n.accountSignedOutTitle), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey<String>('account-sign-in-google')),
+        findsOneWidget,
+      );
+      expect(find.text(l10n.accountMismatchTitle), findsNothing);
+    });
+  }
+
+  testWidgets('a rejected Google result explains the mismatch safely', (
+    tester,
+  ) async {
+    final gateway = _FakeAccountGateway(
+      failure: const SyncAccountException('unexpected-account-id'),
+    );
+    await _pump(tester, gateway: gateway);
+
+    await tester.tap(
+      find.byKey(const ValueKey<String>('account-sign-in-google')),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text(l10n.accountMismatchTitle), findsOneWidget);
+    expect(find.text(l10n.accountSignInFailed), findsNothing);
+    expect(find.text(l10n.accountSyncOnTitle), findsNothing);
+  });
+
+  testWidgets('a rejected refresh cannot reuse the previously loaded account', (
+    tester,
+  ) async {
+    final gateway = _FakeAccountGateway(account: _user);
+    await _pump(tester, gateway: gateway, readAccountFromGateway: true);
+    expect(find.text(l10n.accountSignedInTitle), findsOneWidget);
+
+    gateway.readFailure = const SyncAccountException('unexpected-account-id');
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(AccountScreen)),
+    );
+    container.invalidate(currentAccountProvider);
+    await tester.pumpAndSettle();
+
+    expect(find.text(l10n.accountMismatchTitle), findsOneWidget);
+    expect(find.text(l10n.accountSignedInTitle), findsNothing);
+    expect(find.text(l10n.accountSyncOffTitle), findsNothing);
+    expect(find.text(l10n.accountSyncOnTitle), findsNothing);
+    expect(
+      find.byKey(const ValueKey<String>('account-preview-merge')),
+      findsNothing,
+    );
+    expect(
+      find.byKey(const ValueKey<String>('account-sync-now')),
+      findsNothing,
+    );
+  });
+
   testWidgets('a failed sign-in reports failure without leaking the reason', (
     tester,
   ) async {
@@ -468,12 +549,8 @@ void main() {
     testWidgets('a paused project is named rather than blamed on the network', (
       tester,
     ) async {
-      // His phone on 2026-10-08, and the message he sent: «нет кнопки — войти
-      // заново, только Повторить». The project had been paused for inactivity
-      // and was answering 403 `project_paused`; the screen said «Возможно, нет
-      // сети» while the phone could ping the endpoint in 110 ms, and offered
-      // the one button that could not help. Nothing on it was true and there
-      // was no way forward.
+      // A reachable server can return 403 `project_paused`. Neither a network
+      // warning nor signing in again can resolve that service state.
       await _pump(
         tester,
         accountError: const SyncAccountException('account-project-paused'),
@@ -537,14 +614,21 @@ final AppwriteConfig _ready = AppwriteConfig.resolve(
 );
 
 final class _FakeAccountGateway implements AccountGateway {
-  _FakeAccountGateway({this.failure});
+  _FakeAccountGateway({this.failure, this.readFailure, this.account});
 
   final Object? failure;
+  Object? readFailure;
+  SyncAccount? account;
   final List<SyncAuthProvider> signInCalls = <SyncAuthProvider>[];
   int signOutCalls = 0;
 
   @override
-  Future<SyncAccount?> currentAccount() async => null;
+  Future<SyncAccount?> currentAccount() async {
+    if (readFailure != null) {
+      throw readFailure!;
+    }
+    return account;
+  }
 
   @override
   Future<SyncAccount> signIn(SyncAuthProvider provider) async {
@@ -565,6 +649,8 @@ final class _FakeAccountGateway implements AccountGateway {
   @override
   Future<void> signOut() async {
     signOutCalls++;
+    readFailure = null;
+    account = null;
   }
 
   @override
@@ -581,6 +667,7 @@ Future<void> _pump(
   SyncAccount? account,
   Object? accountError,
   AccountGateway? gateway,
+  bool readAccountFromGateway = false,
   SyncTransportSnapshot? transport,
   _FakeCycle? cycle,
 }) async {
@@ -606,6 +693,9 @@ Future<void> _pump(
           gateway ?? _FakeAccountGateway(),
         ),
         currentAccountProvider.overrideWith((ref) async {
+          if (readAccountFromGateway) {
+            return ref.watch(accountGatewayProvider)!.currentAccount();
+          }
           if (accountError != null) {
             throw accountError;
           }

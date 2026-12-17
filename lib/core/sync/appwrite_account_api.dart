@@ -1,4 +1,4 @@
-/// The only file in the repository that talks to `package:appwrite`.
+/// The account adapter that talks to `package:appwrite`.
 ///
 /// It holds no rules. Every decision — what counts as signed out, when a link
 /// is refused — lives in [AppwriteAccountGateway], which is why that class can
@@ -54,12 +54,9 @@ final class LiveAppwriteAccountApi implements AppwriteAccountApi {
   /// channel and a binding, and this decision should not need any of them to
   /// be examined.
   ///
-  /// The **type**, not the code: 403 is also how a project refuses a request it
-  /// understands perfectly well. Read off his phone on 2026-10-08, where the
-  /// screen said "you may be offline" while the device could ping the endpoint
-  /// in 110 ms — and where signing in again, the one thing the app suggested,
-  /// could not have worked, because signing in is a request to the same paused
-  /// project.
+  /// Check the error type: an ordinary permission refusal can also return 403.
+  /// A reachable network does not make a paused project available, and signing
+  /// in again cannot resolve the pause because it calls the same project.
   static bool isProjectPaused(Object error) =>
       error is AppwriteException && error.type == _projectPausedType;
 

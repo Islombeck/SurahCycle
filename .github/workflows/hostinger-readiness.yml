@@ -1,0 +1,145 @@
+name: Hostinger Android preparation
+
+on:
+  push:
+    branches:
+      - 'preparation/hostinger-*'
+    paths:
+      - '.github/workflows/hostinger-readiness.yml'
+      - 'android/**'
+      - 'lib/**'
+      - 'assets/**'
+      - 'pubspec.yaml'
+      - 'pubspec.lock'
+  workflow_dispatch:
+
+# Compilation only: no deployment, installation, credentials or production API
+# requests. The override is deliberately a reserved, nonresolving .invalid host.
+permissions:
+  contents: read
+
+concurrency:
+  group: hostinger-readiness-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  android:
+    name: Android callback (${{ matrix.configuration }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        configuration: [cloud-default, migration-override]
+    env:
+      CI: 'true'
+      FLUTTER_SUPPRESS_ANALYTICS: 'true'
+    steps:
+      - name: Check out the preparation commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install the pinned Flutter toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch 3.44.7 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          test "$(git -C "$RUNNER_TEMP/flutter" rev-parse HEAD)" = 84fc5cbb223bc12f83d65b647ff8a56caf779ffd
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+          echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/flutter/bin/flutter" config --no-analytics
+      - name: Resolve the existing dependency lockfile
+        run: |
+          flutter pub get --enforce-lockfile
+          flutter gen-l10n
+      - name: Compile the default Cloud configuration
+        if: matrix.configuration == 'cloud-default'
+        run: flutter build apk --debug --no-pub
+      - name: Compile an overridden migration configuration
+        if: matrix.configuration == 'migration-override'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/migration-defines.json" <<'JSON'
+          {
+            "APPWRITE_ENDPOINT": "https://migration-ci.invalid/v1",
+            "APPWRITE_PROJECT_ID": "hostinger-ci-check",
+            "APPWRITE_EXPECTED_USER_ID": "retained-ci-user"
+          }
+          JSON
+          flutter build apk --debug --no-pub \
+            --dart-define-from-file="$RUNNER_TEMP/migration-defines.json"
+      - name: Inspect the callback in the actual APK
+        env:
+          CONFIGURATION: ${{ matrix.configuration }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest print \
+            build/app/outputs/flutter-apk/app-debug.apk > "$RUNNER_TEMP/compiled-manifest.xml"
+          python3 - <<'PY'
+          import json
+          import os
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          android = '{http://schemas.android.com/apk/res/android}'
+          root = ET.parse(Path(os.environ['RUNNER_TEMP']) / 'compiled-manifest.xml').getroot()
+          assert root.get('package') == 'dev.murajaah.murajaah', 'Application ID changed'
+          callbacks = [activity for activity in root.findall('./application/activity')
+                       if activity.get(android + 'name') == 'com.linusu.flutter_web_auth_2.CallbackActivity']
+          assert len(callbacks) == 1, 'Expected exactly one OAuth callback activity'
+          schemes = [data.get(android + 'scheme') for data in callbacks[0].findall('./intent-filter/data')]
+          project = ('6aa91956000d1d490a3e' if os.environ['CONFIGURATION'] == 'cloud-default'
+                     else 'hostinger-ci-check')
+          affinity = callbacks[0].get(android + 'taskAffinity')
+          print(json.dumps({'package': root.get('package'), 'callbackSchemes': schemes,
+                            'taskAffinity': affinity}))
+          assert schemes == ['appwrite-callback-' + project], 'Compiled OAuth scheme is inconsistent'
+          # apkanalyzer may print a string-pool reference for an empty string.
+          # AAPT2 resolves the actual compiled value; only the callback activity's
+          # explicitly empty string is accepted. Do not allowlist @string values.
+          import re
+          import subprocess
+
+          candidates = [
+              p for p in Path(os.environ['ANDROID_HOME'], 'build-tools').glob('*/aapt2')
+              if re.fullmatch(r'\d+\.\d+\.\d+', p.parent.name)
+          ]
+          assert candidates, 'Android build-tools aapt2 is unavailable'
+          aapt2 = max(candidates, key=lambda p: tuple(map(int, p.parent.name.split('.'))))
+          dump = subprocess.check_output([
+              str(aapt2), 'dump', 'xmltree',
+              'build/app/outputs/flutter-apk/app-debug.apk',
+              '--file', 'AndroidManifest.xml',
+          ], text=True)
+          activities = []
+          current = None
+          for line in dump.splitlines():
+              element = re.fullmatch(r'\s*E: (\S+) \(line=\d+\)', line)
+              if element:
+                  if current is not None:
+                      activities.append(current)
+                  current = {} if element.group(1) == 'activity' else None
+                  continue
+              if current is not None:
+                  attr = re.fullmatch(
+                      r'\s*A: http://schemas\.android\.com/apk/res/android:'
+                      r'(name|taskAffinity)(?:\(0x[0-9a-fA-F]+\))?=(.*)', line)
+                  if attr:
+                      assert attr.group(1) not in current, 'Duplicate callback attribute'
+                      current[attr.group(1)] = attr.group(2)
+          if current is not None:
+              activities.append(current)
+          name = '"com.linusu.flutter_web_auth_2.CallbackActivity"'
+          callback_nodes = [a for a in activities
+                            if a.get('name') in (name, name + ' (Raw: ' + name + ')')]
+          assert len(callback_nodes) == 1, 'aapt2 expected exactly one callback activity'
+          compiled_affinity = callback_nodes[0].get('taskAffinity')
+          print(json.dumps({'aapt2BuildTools': aapt2.parent.name,
+                            'callback': callback_nodes[0],
+                            'aapt2TaskAffinity': compiled_affinity}))
+          assert compiled_affinity == '""', 'Callback task affinity must be an explicitly empty string'
+          print('Compiled APK keeps its application ID and has the expected OAuth callback.')
+          PY

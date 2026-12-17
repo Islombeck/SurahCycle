@@ -11,11 +11,15 @@
 /// data into an account stays an explicit merge decision instead of two
 /// lifetimes quietly sharing the same rows.
 final class SyncOwnerKey {
-  factory SyncOwnerKey.user(String userId) {
+  factory SyncOwnerKey.user(String userId, {String? backendId}) {
     if (userId.isEmpty) {
       throw ArgumentError.value(userId, 'userId', 'Must not be empty.');
     }
-    return SyncOwnerKey._('user:$userId');
+    if (backendId == null) return SyncOwnerKey._('user:$userId');
+    if (!RegExp(r'^[a-f0-9]{64}$').hasMatch(backendId)) {
+      throw ArgumentError.value(backendId, 'backendId', 'Must be SHA-256 hex.');
+    }
+    return SyncOwnerKey._('backend:$backendId:user:$userId');
   }
 
   /// Rebuilds a key from the form it was stored in.
@@ -38,6 +42,19 @@ final class SyncOwnerKey {
   final String value;
 
   bool get isLocal => value == local.value;
+
+  /// The account remains the same when its server changes. Transport state
+  /// does not: an old server's cursor and activation cannot be reused on a
+  /// different server, even when migration preserves the Appwrite user ID.
+  String? get userId {
+    if (value.startsWith('user:')) return value.substring(5);
+    return RegExp(
+      r'^backend:[a-f0-9]{64}:user:(.+)$',
+    ).firstMatch(value)?.group(1);
+  }
+
+  bool belongsToUser(String candidate) =>
+      candidate.isNotEmpty && userId == candidate;
 
   @override
   bool operator ==(Object other) =>

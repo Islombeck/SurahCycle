@@ -10,6 +10,12 @@ verified that has not actually run on an Apple device or a simulator.
 Nothing in this file has been built or run on Apple hardware. Every claim below
 is read off the repository, and each one says how it was established.
 
+**OAuth review corrected on 2026-12-17:** the earlier claim that a missing
+`CFBundleURLTypes` entry necessarily breaks Appwrite sign-in was incorrect.
+The pinned Flutter plugin handles its custom-scheme callback through an Apple
+authentication session. See §2.1 for source evidence and the remaining device
+verification. This correction does not claim an iOS build or sign-in succeeded.
+
 **Two older iOS documents exist and are still worth reading, with one
 correction each.** `IOS_TESTING.md` is the Mac setup and verification
 procedure and is current. `IOS_WIDGET.md` is the WidgetKit plan; its
@@ -49,14 +55,15 @@ luck. Verified by reading every platform branch in `lib/`:
 | Database, rotation, recitations, learning, recall, statistics | Pure Dart and Drift. `drift_flutter` opens a file in the documents directory on both platforms. |
 | Prayer times | `adhan_dart` is pure Dart; the Uzbek provider is HTTP; the cache is `dart:io` files. |
 | Location | `geolocator` supports iOS and the usage description is already in `Info.plist`. |
-| Account and sync | `appwrite` supports iOS — **but see §2.1, it cannot complete a sign-in yet.** |
+| Account and sync | The pinned Appwrite/Flutter auth stack provides the iOS callback path. A real-device sign-in and retained-account check remain unverified; see §2.1. |
 | Learning notification channel | `MethodChannelLearningNotifications` returns early unless `defaultTargetPlatform == android`, and catches `MissingPluginException` besides. A no-op on iOS, never a crash. |
 | Media-permission channel | Same two guards in `just_audio_playback.dart`. |
 | Home-screen widgets | Every call is behind an Android check and uses `qualifiedAndroidName`. They simply do not exist on iOS. |
 | Screensaver (DreamService) | Android-only by nature; there is no iOS equivalent and none is pretended. |
 
-So the **first** iOS run should reach Home with real data. What it will not do
-is sign in, play audio in the background, or show anything on the home screen.
+A first iOS build and run remain unverified. Background audio and home-screen
+widgets require the platform work described below; OAuth needs an actual
+round-trip test, not an assumed missing plist entry.
 
 ---
 
@@ -64,22 +71,32 @@ is sign in, play audio in the background, or show anything on the home screen.
 
 Ordered by what stops a user, not by effort.
 
-### 2.1 OAuth sign-in cannot return to the app — **blocker**
+### 2.1 OAuth callback path exists; device verification remains open
 
-`Info.plist` has no `CFBundleURLTypes`. Appwrite's OAuth2 flow opens a browser
-and comes back through a custom scheme; on Android that is handled by
-`com.linusu.flutter_web_auth_2.CallbackActivity`, which **is** declared in
-`AndroidManifest.xml`. The iOS half is missing, so the browser completes the
-login and has nowhere to hand the session back to.
+`Info.plist` has no `CFBundleURLTypes`, which is valid for this Flutter flow.
+The pinned [Appwrite Flutter SDK 26.2.0](https://github.com/appwrite/sdk-for-flutter/blob/26.2.0/lib/src/client_io.dart)
+passes `appwrite-callback-<projectId>` to `FlutterWebAuth2.authenticate` on both
+Android and iOS. The pinned [flutter_web_auth_2 5.1.0 documentation](https://pub.dev/packages/flutter_web_auth_2/versions/5.1.0)
+says ordinary iOS authentication needs no additional configuration; its
+[iOS implementation](https://github.com/ThexXTURBOXx/flutter_web_auth_2/blob/5.1.0/flutter_web_auth_2/ios/flutter_web_auth_2/Sources/flutter_web_auth_2/FlutterWebAuth2Plugin.swift)
+uses `ASWebAuthenticationSession` with that custom callback scheme. Universal
+links use a separate HTTPS flow and are not what this app asks the SDK to use.
 
-Needs: a URL type whose scheme is `appwrite-callback-<projectId>`. The project
-id is public configuration and already lives in the build defines — do not
-invent a second copy of it in the plist by hand without checking it against
-`AppwriteConfig`.
+No URL type was added during migration preparation. The callback scheme comes
+from the same `APPWRITE_PROJECT_ID` as the client. Android does need a native
+intent filter; its Gradle manifest placeholder now derives from that Flutter
+define instead of keeping a second hardcoded callback project.
 
-Until this is done, every account feature on iOS ends at
-«Не удалось связаться с аккаунтом», and the new paused-project card added on
-2026-10-08 will not help, because the failure is local.
+Still required on Apple hardware: build the app, register the existing iOS
+bundle identifier as a platform in the destination Appwrite project, then
+complete Google sign-in against the prepared destination and verify the
+returned Appwrite `$id` equals the retained source id. Also test cancellation,
+restart/session persistence and the wrong-account refusal. An identical email
+address is insufficient evidence. The optional `APPWRITE_EXPECTED_USER_ID`
+guard must come from verified migration data, not a guessed account id.
+
+The default endpoint/project and the iOS bundle identifier remain unchanged.
+Do not switch the working app to Hostinger before the owner's consent.
 
 ### 2.2 Background audio is declared on one platform only
 
@@ -117,8 +134,8 @@ fuller plan, corrected as above):
 - interactivity (marking a surah from the widget) is an Android-only mechanism
   here; on iOS it would be App Intents, and the headless path does not exist.
 
-Do not start this before §2.1 and §2.2. A widget on a phone that cannot sign in
-is the least useful thing to build first.
+Verify the basic app, OAuth flow (§2.1) and background audio (§2.2) before
+starting the widget target.
 
 ### 2.4 The silent Learning notification has no iOS half
 
@@ -128,8 +145,8 @@ permission request. The Dart interface (`LearningNotificationChannel`) is
 already the right shape — implement it in Swift against the same three methods
 and the opt-in rule holds without changing Dart.
 
-**The owner's privacy choice travels with this**: `lock_screen_show_notifications
-= 0` on his device is deliberate. An iOS implementation must not show the body
+**Preserve the user’s notification privacy choice.** An iOS implementation
+must respect notification settings and must not expose notification bodies
 on a locked screen by default.
 
 ### 2.5 Nothing is known about iPad, Dynamic Type or VoiceOver
@@ -197,7 +214,7 @@ this:
   what replaces it.
 - The Kotlin tests of these comparisons are in
   `android/app/src/test/kotlin/dev/murajaah/murajaah/widget/PrayerBoundaryTest.kt`,
-  on his real day. A Swift port should pass the same cases.
+  using representative boundary cases. A Swift port should pass the same cases.
 
 The original finding:
 
@@ -206,8 +223,8 @@ projection since schema 6, and `WidgetSyncCoordinator` nudged the rotation and
 learning receivers only — the prayer receiver was never told, and
 `prayer_widget_info.xml` sets `updatePeriodMillis="0"`, so Android had no
 schedule either. The widget rendered once and kept that frame: whichever prayer
-was current when the launcher built it stayed highlighted. The owner reported
-exactly that.
+was current when the launcher built it stayed highlighted. This is the failure
+the refresh scheduling must prevent.
 
 The nudge is now sent (`updatePrayerWidget`, with a test that was watched
 failing). **That only fixes the case where the app runs.** `isCurrent` and
@@ -238,9 +255,9 @@ Whoever decides it should decide it for both platforms at once.
 
 ## 5. Suggested order
 
-1. §2.1 sign-in, because nothing else about the account can be tested without it.
-2. A first `flutter build ios` and a simulator run of the local-only app, with
+1. A first `flutter build ios` and a simulator run of the local-only app, with
    whatever that turns up written down here.
+2. §2.1 Google OAuth and retained-account verification on an Apple device.
 3. §2.2 background audio.
 4. §2.5 an iPad case in the narrow-layout suite.
 5. §4.1 decided for both platforms.
@@ -254,6 +271,12 @@ Whoever decides it should decide it for both platforms at once.
 Append here. Newest first, one entry per checkpoint, each saying what was
 verified and how.
 
+- **2026-12-17, Hostinger preparation** — Corrected §2.1's missing-URL-type
+  claim against the exact pinned SDK 26.2.0 and flutter_web_auth_2 5.1.0 source
+  and documentation. The plugin uses `ASWebAuthenticationSession`; no iOS
+  plist edit is required for its ordinary custom-scheme flow. The source review
+  is complete. No Apple build, simulator run, Google round trip or destination
+  account verification has been performed. Production remains on Cloud.
 - **2026-10-09, evening** — Android's launcher icon is now the brand mark
   (`brand/surahcycle_logo.svg`, the one on the sign-in consent screens).
   **iOS still ships the Flutter placeholder** in
