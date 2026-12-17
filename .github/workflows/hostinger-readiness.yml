@@ -97,9 +97,49 @@ jobs:
           print(json.dumps({'package': root.get('package'), 'callbackSchemes': schemes,
                             'taskAffinity': affinity}))
           assert schemes == ['appwrite-callback-' + project], 'Compiled OAuth scheme is inconsistent'
-          # Android's BinaryXmlParser renders typed NULL/data=1 as @empty.
-          # It is the compiled empty value; absent, @null and named affinities
-          # remain refused. See tools/base/apkparser/.../BinaryXmlParser.java.
-          assert affinity in ('', '@empty'), 'OAuth activity task affinity changed'
+          # apkanalyzer may print a string-pool reference for an empty string.
+          # AAPT2 resolves the actual compiled value; only the callback activity's
+          # explicitly empty string is accepted. Do not allowlist @string values.
+          import re
+          import subprocess
+
+          candidates = [
+              p for p in Path(os.environ['ANDROID_HOME'], 'build-tools').glob('*/aapt2')
+              if re.fullmatch(r'\d+\.\d+\.\d+', p.parent.name)
+          ]
+          assert candidates, 'Android build-tools aapt2 is unavailable'
+          aapt2 = max(candidates, key=lambda p: tuple(map(int, p.parent.name.split('.'))))
+          dump = subprocess.check_output([
+              str(aapt2), 'dump', 'xmltree',
+              'build/app/outputs/flutter-apk/app-debug.apk',
+              '--file', 'AndroidManifest.xml',
+          ], text=True)
+          activities = []
+          current = None
+          for line in dump.splitlines():
+              element = re.fullmatch(r'\s*E: (\S+) \(line=\d+\)', line)
+              if element:
+                  if current is not None:
+                      activities.append(current)
+                  current = {} if element.group(1) == 'activity' else None
+                  continue
+              if current is not None:
+                  attr = re.fullmatch(
+                      r'\s*A: http://schemas\.android\.com/apk/res/android:'
+                      r'(name|taskAffinity)(?:\(0x[0-9a-fA-F]+\))?=(.*)', line)
+                  if attr:
+                      assert attr.group(1) not in current, 'Duplicate callback attribute'
+                      current[attr.group(1)] = attr.group(2)
+          if current is not None:
+              activities.append(current)
+          name = '"com.linusu.flutter_web_auth_2.CallbackActivity"'
+          callback_nodes = [a for a in activities
+                            if a.get('name') in (name, name + ' (Raw: ' + name + ')')]
+          assert len(callback_nodes) == 1, 'aapt2 expected exactly one callback activity'
+          compiled_affinity = callback_nodes[0].get('taskAffinity')
+          print(json.dumps({'aapt2BuildTools': aapt2.parent.name,
+                            'callback': callback_nodes[0],
+                            'aapt2TaskAffinity': compiled_affinity}))
+          assert compiled_affinity == '""', 'Callback task affinity must be an explicitly empty string'
           print('Compiled APK keeps its application ID and has the expected OAuth callback.')
           PY
