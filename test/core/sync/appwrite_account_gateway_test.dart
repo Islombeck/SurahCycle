@@ -33,12 +33,19 @@ final class _FakeAccountApi implements AppwriteAccountApi {
   String? userIdAfterPassword = 'user-from-password';
 
   int signOutCalls = 0;
+  bool failSignOut = false;
+  bool failOAuthAfterSession = false;
+  int identityReads = 0;
+  final List<String?> revokedUsers = <String?>[];
 
   @override
   Future<String?> currentUserId() async => userId;
 
   @override
-  Future<List<String>> identityProviders() async => providers;
+  Future<List<String>> identityProviders() async {
+    identityReads++;
+    return providers;
+  }
 
   @override
   Future<void> createOAuth2Session(String providerName) async {
@@ -51,6 +58,9 @@ final class _FakeAccountApi implements AppwriteAccountApi {
     }
     if (!providers.contains(providerName)) {
       providers = <String>[...providers, providerName];
+    }
+    if (failOAuthAfterSession) {
+      throw const SyncAccountException('oauth-cancelled-or-unreachable');
     }
   }
 
@@ -66,6 +76,10 @@ final class _FakeAccountApi implements AppwriteAccountApi {
   @override
   Future<void> deleteCurrentSession() async {
     signOutCalls++;
+    if (failSignOut) {
+      throw const SyncAccountException('account-unreachable');
+    }
+    revokedUsers.add(userId);
     userId = null;
     providers = const <String>[];
   }
@@ -231,6 +245,175 @@ void main() {
     });
   });
 
+  group('retaining the migration account', () {
+    test('a matching persisted account is accepted', () async {
+      final gateway = AppwriteAccountGateway(
+        _FakeAccountApi(userId: 'retained-user', providers: ['google']),
+        expectedUserId: 'retained-user',
+      );
+
+      expect((await gateway.currentAccount())!.userId, 'retained-user');
+    });
+
+    test('startup blocks a different account without revoking it', () async {
+      final api = _FakeAccountApi(userId: 'other-user');
+      final gateway = AppwriteAccountGateway(
+        api,
+        expectedUserId: 'retained-user',
+      );
+
+      for (var attempt = 0; attempt < 2; attempt++) {
+        await expectLater(
+          gateway.currentAccount(),
+          throwsA(
+            isA<SyncAccountException>().having(
+              (error) => error.reason,
+              'reason',
+              'unexpected-account-id',
+            ),
+          ),
+        );
+      }
+      expect(api.signOutCalls, 0);
+      expect(api.identityReads, 0);
+      expect(api.userId, 'other-user');
+    });
+
+    test(
+      'Google must return the retained id before exposing an account',
+      () async {
+        final api = _FakeAccountApi(userIdAfterOAuth: 'retained-user');
+        final gateway = AppwriteAccountGateway(
+          api,
+          expectedUserId: 'retained-user',
+        );
+
+        final account = await gateway.signIn(SyncAuthProvider.google);
+
+        expect(account.userId, 'retained-user');
+        expect(account.linkedProviders, contains(SyncAuthProvider.google));
+        expect(api.signOutCalls, 0);
+      },
+    );
+
+    test(
+      'a newly selected wrong account is rejected and its session revoked',
+      () async {
+        final api = _FakeAccountApi(userIdAfterOAuth: 'other-user');
+        final gateway = AppwriteAccountGateway(
+          api,
+          expectedUserId: 'retained-user',
+        );
+
+        await expectLater(
+          gateway.signIn(SyncAuthProvider.google),
+          throwsA(
+            isA<SyncAccountException>().having(
+              (error) => error.reason,
+              'reason',
+              'unexpected-account-id',
+            ),
+          ),
+        );
+
+        expect(api.revokedUsers, ['other-user']);
+        expect(api.identityReads, 0);
+        expect(await gateway.currentAccount(), isNull);
+      },
+    );
+
+    test('the guard survives failed cleanup and a recreated gateway', () async {
+      final api = _FakeAccountApi(userIdAfterOAuth: 'other-user')
+        ..failSignOut = true;
+      final gateway = AppwriteAccountGateway(
+        api,
+        expectedUserId: 'retained-user',
+      );
+
+      await expectLater(
+        gateway.signIn(SyncAuthProvider.google),
+        throwsA(isA<SyncAccountException>()),
+      );
+      await expectLater(
+        gateway.currentAccount(),
+        throwsA(isA<SyncAccountException>()),
+      );
+      await expectLater(
+        AppwriteAccountGateway(
+          api,
+          expectedUserId: 'retained-user',
+        ).currentAccount(),
+        throwsA(isA<SyncAccountException>()),
+      );
+      expect(api.identityReads, 0);
+    });
+
+    test(
+      'an existing wrong session needs explicit sign-out before OAuth',
+      () async {
+        final api = _FakeAccountApi(userId: 'other-user');
+        final gateway = AppwriteAccountGateway(
+          api,
+          expectedUserId: 'retained-user',
+        );
+
+        await expectLater(
+          gateway.signIn(SyncAuthProvider.google),
+          throwsA(isA<SyncAccountException>()),
+        );
+        await expectLater(
+          gateway.linkIdentity(SyncAuthProvider.google),
+          throwsA(isA<SyncAccountException>()),
+        );
+        expect(api.oauthCalls, isEmpty);
+        expect(api.signOutCalls, 0);
+      },
+    );
+
+    test(
+      'cleanup revokes only the changed session, never the original user',
+      () async {
+        final api = _FakeAccountApi(
+          userId: 'retained-user',
+          userIdAfterOAuth: 'other-user',
+        );
+        final gateway = AppwriteAccountGateway(
+          api,
+          expectedUserId: 'retained-user',
+        );
+
+        await expectLater(
+          gateway.signIn(SyncAuthProvider.google),
+          throwsA(isA<SyncAccountException>()),
+        );
+
+        expect(api.revokedUsers, ['other-user']);
+      },
+    );
+
+    test(
+      'the acceptance password path cannot bypass the same-id guard',
+      () async {
+        final api = _FakeAccountApi()..userIdAfterPassword = 'other-user';
+        final gateway = AppwriteAccountGateway(
+          api,
+          expectedUserId: 'retained-user',
+        );
+
+        await expectLater(
+          gateway.signInWithPassword(
+            email: 'test@example.test',
+            password: 'test-only',
+          ),
+          throwsA(isA<SyncAccountException>()),
+        );
+
+        expect(api.revokedUsers, ['other-user']);
+        expect(api.identityReads, 0);
+      },
+    );
+  });
+
   group('linkIdentity', () {
     test('is refused while signed out', () async {
       final api = _FakeAccountApi();
@@ -276,7 +459,65 @@ void main() {
         gateway.linkIdentity(SyncAuthProvider.yandex),
         throwsA(isA<SyncIdentityLinkException>()),
       );
+      expect(api.signOutCalls, 1);
+      expect(await gateway.currentAccount(), isNull);
     });
+
+    test(
+      'failed session cleanup cannot expose the wrong linked account',
+      () async {
+        final api = _FakeAccountApi(
+          userId: 'original-user',
+          userIdAfterOAuth: 'other-user',
+        )..failSignOut = true;
+        final gateway = AppwriteAccountGateway(api);
+
+        await expectLater(
+          gateway.linkIdentity(SyncAuthProvider.google),
+          throwsA(isA<SyncIdentityLinkException>()),
+        );
+        await expectLater(
+          gateway.currentAccount(),
+          throwsA(isA<SyncAccountException>()),
+          reason: 'the screen re-reads the account after a failed link',
+        );
+      },
+    );
+
+    test(
+      'a browser error after a session switch also blocks account refresh',
+      () async {
+        final api = _FakeAccountApi(
+          userId: 'original-user',
+          userIdAfterOAuth: 'other-user',
+        )..failOAuthAfterSession = true;
+        final gateway = AppwriteAccountGateway(api);
+
+        await expectLater(
+          gateway.linkIdentity(SyncAuthProvider.google),
+          throwsA(isA<SyncAccountException>()),
+        );
+        await expectLater(
+          gateway.currentAccount(),
+          throwsA(
+            isA<SyncAccountException>().having(
+              (error) => error.reason,
+              'reason',
+              'account-session-rejected',
+            ),
+          ),
+        );
+        expect(api.identityReads, 0);
+
+        // Only an explicit sign-out clears this in-memory link constraint.
+        await gateway.signOut();
+        api.userId = 'intentionally-selected-user';
+        expect(
+          (await gateway.currentAccount())!.userId,
+          'intentionally-selected-user',
+        );
+      },
+    );
   });
 
   test('signOut ends the session exactly once', () async {
@@ -293,9 +534,8 @@ void main() {
     test(
       'exportCloudData fails rather than returning an empty export',
       () async {
-        // Nothing of the user's has ever left the device: no table is
-        // provisioned. An empty map shaped like a successful export would read
-        // as "backed up, nothing to restore".
+        // TablesDB contains real sync data, but this port cannot produce a
+        // complete export. An empty result would falsely claim a backup.
         final gateway = AppwriteAccountGateway(
           _FakeAccountApi(userId: 'user-1'),
         );

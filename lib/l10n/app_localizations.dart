@@ -2356,6 +2356,18 @@ abstract class AppLocalizations {
   /// **'Возможно, нет сети. Это не значит, что вас разлогинили.'**
   String get accountUnknownBody;
 
+  /// No description provided for @accountMismatchTitle.
+  ///
+  /// In ru, this message translates to:
+  /// **'Вход выполнен в другой аккаунт'**
+  String get accountMismatchTitle;
+
+  /// No description provided for @accountMismatchBody.
+  ///
+  /// In ru, this message translates to:
+  /// **'Выйдите и войдите в исходный аккаунт. Данные на телефоне сохранены, синхронизация с этим аккаунтом заблокирована.'**
+  String get accountMismatchBody;
+
   /// No description provided for @accountPausedTitle.
   ///
   /// In ru, this message translates to:

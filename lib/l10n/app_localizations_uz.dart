@@ -1321,6 +1321,13 @@ class AppLocalizationsUz extends AppLocalizations {
       'Internet yoʻq boʻlishi mumkin. Bu chiqib ketdingiz degani emas.';
 
   @override
+  String get accountMismatchTitle => 'Boshqa hisobga kirildi';
+
+  @override
+  String get accountMismatchBody =>
+      'Chiqib, avvalgi hisobga kiring. Telefondagi maʼlumotlar saqlangan, bu hisob bilan sinxronlash bloklangan.';
+
+  @override
   String get accountPausedTitle => 'Loyiha toʻxtatib qoʻyilgan';
 
   @override

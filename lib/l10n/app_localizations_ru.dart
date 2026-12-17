@@ -1323,6 +1323,13 @@ class AppLocalizationsRu extends AppLocalizations {
       'Возможно, нет сети. Это не значит, что вас разлогинили.';
 
   @override
+  String get accountMismatchTitle => 'Вход выполнен в другой аккаунт';
+
+  @override
+  String get accountMismatchBody =>
+      'Выйдите и войдите в исходный аккаунт. Данные на телефоне сохранены, синхронизация с этим аккаунтом заблокирована.';
+
+  @override
   String get accountPausedTitle => 'Проект приостановлен';
 
   @override

@@ -136,8 +136,7 @@ final class SyncActivationCoordinator implements SyncActivationGateway {
 
   @override
   Future<SyncMergePreview> prepareFirstSync(SyncAccount account) async {
-    final owner = SyncOwnerKey.user(account.userId);
-    if (owner != _store.owner) {
+    if (!_store.owner.belongsToUser(account.userId)) {
       // This store holds someone else's rows. Continuing would file the new
       // account's decision under the old account's key — the exact
       // sign-out-of-A-into-B mixing that owner scoping exists to prevent.
@@ -262,7 +261,10 @@ final class SyncActivationCoordinator implements SyncActivationGateway {
 
   @override
   Future<bool> isSyncActiveFor(String userId) async {
-    if (SyncOwnerKey.user(userId) != _store.owner) {
+    if (userId.isEmpty) {
+      throw ArgumentError.value(userId, 'userId', 'Must not be empty.');
+    }
+    if (!_store.owner.belongsToUser(userId)) {
       // Answering `false` would be the tempting default, but a caller that
       // believes it asked about B and got B's answer will then set B up
       // against A's store. A wiring mistake has to be loud here.

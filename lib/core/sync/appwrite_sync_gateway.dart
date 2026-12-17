@@ -221,6 +221,13 @@ final class AppwriteSyncGateway implements SyncGateway {
   };
 
   SyncEnvelope _envelopeOf(Map<String, Object?> row) {
+    final rowUserId = _requireString(row, 'userId');
+    if (rowUserId != userId) {
+      // A destination with misconfigured row security must not import another
+      // owner's history into the local database. Refuse the whole page before
+      // its cursor can be acknowledged.
+      throw const SyncTransportException('remote-owner-mismatch');
+    }
     final entityTypeName = _requireString(row, 'entityType');
     final entityType = SyncEntityType.values
         .where((candidate) => candidate.name == entityTypeName)
@@ -239,6 +246,9 @@ final class AppwriteSyncGateway implements SyncGateway {
       _ => throw const SyncTransportException('remote-operation-unknown'),
     };
     final payload = row['payload'];
+    if (operation == SyncOperation.upsert && payload is! String) {
+      throw const SyncTransportException('remote-payload-malformed');
+    }
     return SyncEnvelope(
       id: _requireString(row, '\$id'),
       deviceId: _requireString(row, 'deviceId'),
@@ -249,7 +259,7 @@ final class AppwriteSyncGateway implements SyncGateway {
       createdAtUtc: _requireUtc(row, 'createdAtUtc'),
       updatedAtUtc: _requireUtc(row, 'updatedAtUtc'),
       idempotencyKey: _requireString(row, 'idempotencyKey'),
-      userId: _requireString(row, 'userId'),
+      userId: rowUserId,
       payload: operation == SyncOperation.delete || payload is! String
           ? const <String, Object?>{}
           : _decodePayload(payload),

@@ -1,0 +1,91 @@
+name: Hostinger Android preparation
+
+on:
+  push:
+    branches:
+      - 'preparation/hostinger-*'
+  workflow_dispatch:
+
+# Compilation only: no deployment, installation, credentials or production API
+# requests. The override is deliberately a reserved, nonresolving .invalid host.
+permissions:
+  contents: read
+
+concurrency:
+  group: hostinger-readiness-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  android:
+    name: Android callback (${{ matrix.configuration }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        configuration: [cloud-default, migration-override]
+    env:
+      CI: 'true'
+      FLUTTER_SUPPRESS_ANALYTICS: 'true'
+    steps:
+      - name: Check out the preparation commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install the pinned Flutter toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch 3.44.7 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          test "$(git -C "$RUNNER_TEMP/flutter" rev-parse HEAD)" = 84fc5cbb223bc12f83d65b647ff8a56caf779ffd
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+          echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/flutter/bin/flutter" config --no-analytics
+      - name: Resolve the existing dependency lockfile
+        run: |
+          flutter pub get --enforce-lockfile
+          flutter gen-l10n
+      - name: Compile the default Cloud configuration
+        if: matrix.configuration == 'cloud-default'
+        run: flutter build apk --debug --no-pub
+      - name: Compile an overridden migration configuration
+        if: matrix.configuration == 'migration-override'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/migration-defines.json" <<'JSON'
+          {
+            "APPWRITE_ENDPOINT": "https://migration-ci.invalid/v1",
+            "APPWRITE_PROJECT_ID": "hostinger-ci-check",
+            "APPWRITE_EXPECTED_USER_ID": "retained-ci-user"
+          }
+          JSON
+          flutter build apk --debug --no-pub \
+            --dart-define-from-file="$RUNNER_TEMP/migration-defines.json"
+      - name: Inspect the callback in the actual APK
+        env:
+          CONFIGURATION: ${{ matrix.configuration }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest print \
+            build/app/outputs/flutter-apk/app-debug.apk > "$RUNNER_TEMP/compiled-manifest.xml"
+          python3 - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          android = '{http://schemas.android.com/apk/res/android}'
+          root = ET.parse(Path(os.environ['RUNNER_TEMP']) / 'compiled-manifest.xml').getroot()
+          assert root.get('package') == 'dev.murajaah.murajaah', 'Application ID changed'
+          callbacks = [activity for activity in root.findall('./application/activity')
+                       if activity.get(android + 'name') == 'com.linusu.flutter_web_auth_2.CallbackActivity']
+          assert len(callbacks) == 1, 'Expected exactly one OAuth callback activity'
+          schemes = [data.get(android + 'scheme') for data in callbacks[0].findall('./intent-filter/data')]
+          project = ('6aa91956000d1d490a3e' if os.environ['CONFIGURATION'] == 'cloud-default'
+                     else 'hostinger-ci-check')
+          assert schemes == ['appwrite-callback-' + project], 'Compiled OAuth scheme is inconsistent'
+          assert callbacks[0].get(android + 'taskAffinity') == '', 'OAuth activity task affinity changed'
+          print('Compiled APK keeps its application ID and has the expected OAuth callback.')
+          PY

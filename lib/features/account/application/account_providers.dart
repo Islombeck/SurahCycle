@@ -9,18 +9,38 @@ library;
 import 'dart:io';
 import 'dart:math';
 
+import 'package:appwrite/appwrite.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../../../app/app_providers.dart';
 import '../../../core/data/data.dart';
+import '../../../core/data/sync/drift_backend_migration_backfill.dart';
 import '../../../core/data/sync/sync_recorder.dart';
 import '../../../core/sync/appwrite_account_api.dart';
+import '../../../core/sync/appwrite_session_guard.dart';
 import '../../../core/sync/appwrite_sync_api.dart';
+import '../../../core/sync/guarded_appwrite_sync_api.dart';
 import '../../../core/sync/sync.dart';
 
 final appwriteConfigProvider = Provider<AppwriteConfig>(
   (ref) => AppwriteConfig.fromEnvironment(),
+);
+
+/// One SDK client owns one in-memory cookie jar. A second client using the same
+/// disk directory can still keep stale cookies after Google login/sign-out.
+final appwriteClientProvider = Provider<Client?>((ref) {
+  final config = ref.watch(appwriteConfigProvider);
+  return config.isReady ? createAppwriteClient(config) : null;
+});
+
+final appwriteAccountApiProvider = Provider<AppwriteAccountApi?>((ref) {
+  final client = ref.watch(appwriteClientProvider);
+  return client == null ? null : LiveAppwriteAccountApi(client);
+});
+
+final appwriteSessionGuardProvider = Provider<AppwriteSessionGuard>(
+  (ref) => AppwriteSessionGuard(),
 );
 
 /// The live gateway, or null when this build has no usable configuration.
@@ -34,8 +54,12 @@ final accountGatewayProvider = Provider<AccountGateway?>((ref) {
   if (!config.isReady) {
     return null;
   }
+  final api = ref.watch(appwriteAccountApiProvider);
+  if (api == null) return null;
   return AppwriteAccountGateway(
-    LiveAppwriteAccountApi(createAppwriteClient(config)),
+    api,
+    expectedUserId: config.expectedUserId,
+    sessionGuard: ref.watch(appwriteSessionGuardProvider),
   );
 });
 
@@ -77,17 +101,28 @@ final localBackupGatewayProvider = Provider<LocalBackupGateway>(
 /// The transport, bound to one account, or null when there is nowhere to talk
 /// to or nobody signed in.
 ///
-/// A family on the user id rather than a lookup inside: a gateway that
-/// re-read the session per call could straddle two accounts mid-batch, which
-/// is the one thing owner scoping exists to prevent.
+/// The family binds each gateway to one account. Every REST request then checks
+/// the shared SDK session against that fixed identity, under the same guard
+/// that coordinates sign-in and sign-out.
 final syncGatewayProvider = Provider.family<SyncGateway?, String>((
   ref,
   userId,
 ) {
   final config = ref.watch(appwriteConfigProvider);
   if (!config.isReady || userId.isEmpty) return null;
+  if (config.expectedUserId.isNotEmpty && config.expectedUserId != userId) {
+    throw const SyncAccountException('unexpected-account-id');
+  }
+  final client = ref.watch(appwriteClientProvider);
+  final account = ref.watch(appwriteAccountApiProvider);
+  if (client == null || account == null) return null;
   return AppwriteSyncGateway(
-    api: LiveAppwriteSyncApi(createAppwriteClient(config)),
+    api: GuardedAppwriteSyncApi(
+      delegate: LiveAppwriteSyncApi(client),
+      sessionGuard: ref.watch(appwriteSessionGuardProvider),
+      userId: userId,
+      readUserId: account.currentUserId,
+    ),
     userId: userId,
   );
 });
@@ -107,14 +142,14 @@ final syncInventoryProvider = Provider.family<SyncInventory?, String>((
 });
 
 /// This device's durable sync state for one account: the queue, the cursor and
-/// the activation row, all scoped by owner.
+/// the activation row, scoped by both account and backend.
 ///
 /// A family on the user id for the same reason the gateway is: two accounts on
 /// one phone share a database and must share nothing else.
 final syncStoreProvider = Provider.family<DriftSyncStore, String>(
   (ref, userId) => DriftSyncStore(
     ref.watch(appDatabaseProvider),
-    owner: SyncOwnerKey.user(userId),
+    owner: SyncBackendScope.ownerFor(ref.watch(appwriteConfigProvider), userId),
   ),
 );
 
@@ -136,14 +171,31 @@ final syncDeviceIdProvider = Provider<Future<String> Function()>((ref) {
 /// Turns the history already on this device into queued envelopes.
 ///
 /// Only activation uses it, and only after the owner has agreed to a merge.
-final syncBackfillProvider = Provider.family<SyncBackfill, String>(
-  (ref, userId) => DriftSyncBackfill(
-    database: ref.watch(appDatabaseProvider),
-    outbox: ref.watch(syncStoreProvider(userId)).outbox,
+final syncBackfillProvider = Provider.family<SyncBackfill, String>((
+  ref,
+  userId,
+) {
+  final database = ref.watch(appDatabaseProvider);
+  final destination = ref.watch(syncStoreProvider(userId)).outbox;
+  final delegate = DriftSyncBackfill(
+    database: database,
+    outbox: destination,
     deviceId: ref.watch(syncDeviceIdProvider),
     newId: _randomToken,
-  ),
-);
+  );
+  final config = ref.watch(appwriteConfigProvider);
+  if (config.expectedUserId.isEmpty || SyncBackendScope.isLegacyCloud(config)) {
+    return delegate;
+  }
+  if (config.expectedUserId != userId) {
+    throw const SyncAccountException('migration-account-mismatch');
+  }
+  return DriftBackendMigrationBackfill(
+    delegate: delegate,
+    source: DriftSyncStore(database, owner: SyncOwnerKey.user(userId)).outbox,
+    destination: destination,
+  );
+});
 
 /// The gate between signing in and letting an account touch local data.
 ///
@@ -188,6 +240,13 @@ final syncStatusProvider = Provider<AsyncValue<SyncStatus>>((ref) {
     );
   }
   final account = ref.watch(currentAccountProvider);
+  // Riverpod can retain an old value while a refreshed account is loading or
+  // has failed. A rejected migration identity must never expose controls from
+  // that stale account or borrow its activation state.
+  if (account.hasError) {
+    return AsyncValue<SyncStatus>.error(account.error!, account.stackTrace!);
+  }
+  if (account.isLoading) return const AsyncValue<SyncStatus>.loading();
   final user = account.valueOrNull;
   if (user == null) {
     return account.whenData(
